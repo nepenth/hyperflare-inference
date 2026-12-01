@@ -78,3 +78,62 @@ def test_windows_host_range_stays_below_stalling_wddm_addresses():
     # RTX Spark's driver stalls on host-address hints at 16 TiB and 32 TiB.
     assert CoreStorage.DEVICE_BASE + CoreStorage.RESERVATION_BYTES <= CoreStorage.HOST_BASE
     assert CoreStorage.HOST_BASE + CoreStorage.HOST_RESERVATION_BYTES <= 16 << 40
+
+
+def test_ga10b_integrated_window_places_external_floor_above_curand_table(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation import core_storage
+
+    recorded = {}
+
+    class StopAfterWindow(RuntimeError):
+        pass
+
+    class FakeCuda:
+        def __init__(self):
+            recorded["called"] = True
+            raise StopAfterWindow
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(is_integrated=True, major=8, minor=7, total_memory=8 << 30),
+    )
+    monkeypatch.setattr(core_storage, "_Cuda", FakeCuda)
+    owner = CoreStorage.__new__(CoreStorage)
+    with pytest.raises(StopAfterWindow):
+        CoreStorage.__init__(owner, rank=0, world=1, device=0)
+    assert recorded["called"]
+    assert owner.integrated is True
+    assert owner.EXTERNAL_FLOOR == 0x900000000
+    assert owner.DEVICE_BASE == 0x1200000000
+    assert owner.RESERVATION_BYTES == 48 << 30
+    # External floor stays strictly above cuRAND's [0x3_0000_0000, 0x3_0300_0000] pattern range
+    # and strictly below DEVICE_BASE.
+    assert 0x303000000 < owner.EXTERNAL_FLOOR < owner.DEVICE_BASE
+
+
+def test_device_request_state_vocab_ids_records_numeric_tensor(monkeypatch):
+    import importlib.util
+    import sys
+    from types import ModuleType
+    from ignition.preparation import tensor_metadata
+
+    if importlib.util.find_spec("flashinfer") is None and "ignition.components.flashinfer_sampling" not in sys.modules:
+        stub = ModuleType("ignition.components.flashinfer_sampling")
+        stub.filter_probabilities_out = None
+        stub.probability_filter_workspace = None
+        stub.sample_probabilities = None
+        monkeypatch.setitem(sys.modules, "ignition.components.flashinfer_sampling", stub)
+        monkeypatch.delitem(sys.modules, "ignition.components.sampling", raising=False)
+
+    from ignition.components.sampling import DeviceRequestState
+
+    recorded = []
+    monkeypatch.setattr(tensor_metadata, "record_numeric_tensor", lambda tensor: recorded.append(tensor))
+    state = DeviceRequestState.allocate("cpu", vocab_size=16, capacity=1)
+    ids = state.vocab_ids
+    assert len(recorded) == 1
+    assert recorded[0] is ids
+    assert ids.dtype == torch.int64
+    assert torch.equal(ids, torch.arange(16, dtype=torch.int64))

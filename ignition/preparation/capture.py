@@ -67,7 +67,10 @@ def _seed_warmup_workspaces(stream, device):
             pool = _warmup_pools[index] = torch.cuda.MemPool()
     with torch.cuda.device(index), torch.cuda.stream(stream), torch.cuda.use_mem_pool(pool):
         operand = torch.empty((512, 512), dtype=torch.bfloat16, device=device)
-        torch.mm(operand, operand, out=torch.empty_like(operand))
+        bias = torch.empty((512,), dtype=torch.bfloat16, device=device)
+        out = torch.empty_like(operand)
+        torch.mm(operand, operand, out=out)
+        torch.addmm(bias, operand, operand, out=out)
     stream.synchronize()
 
 
@@ -167,6 +170,18 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                 warm.synchronize()
                 stage.update(advance=1)
         stream.wait_stream(warm)
+        if getattr(warmup_storage, "integrated", False):
+            # On unified-memory GPUs (e.g., Jetson SM87), the first CUDA graph capture trims
+            # CUDA's pre-init low allocation slab, reopening free spans below EXTERNAL_FLOOR.
+            # Trigger one minimal probe capture and reseal before capturing any serving graph.
+            with warmup():
+                probe_buf = torch.empty((1,), dtype=torch.int8, device=device)
+                probe_graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(probe_graph, stream=stream):
+                    probe_buf.zero_()
+                del probe_graph, probe_buf
+            stream.synchronize()
+            warmup_storage.seal_low_window()
         ordered_names = _capture_order(names, compiled, coordinator)
         retired = False
         with phase(progress, label, total=len(names)) as stage:
@@ -208,6 +223,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         function()
                     if exporting:
                         graph = record_export_graph(graph, warmup_storage, owners=(function,))
+                        if getattr(warmup_storage, "integrated", False):
+                            warmup_storage.seal_low_window()
                     elif retain_graphs:
                         if progress is not None:
                             progress(f"instantiating {name}: {memory_detail()}")
